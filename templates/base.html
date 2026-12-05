@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>IronPeak Fitness</title>
+<style>
+body{font-family:-apple-system,Segoe UI,Arial,sans-serif;margin:0;background:#f3f5f2;color:#1b231c}
+header{background:#1f2937;color:#fff;padding:14px 28px;display:flex;justify-content:space-between;align-items:center}
+header strong span{color:#a3e635}
+header a{color:#fff;margin-left:16px}
+main{max-width:960px;margin:28px auto;padding:0 16px}
+.card{background:#fff;border-radius:8px;padding:20px 24px;margin-bottom:20px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px;border-bottom:1px solid #e4e8e3;vertical-align:top}
+input,select,textarea{padding:7px;margin:4px 0 10px;width:100%;box-sizing:border-box;border:1px solid #c9d1c8;border-radius:4px}
+button{background:#3f6212;color:#fff;border:0;padding:9px 18px;border-radius:4px;cursor:pointer}
+.err{color:#b3261e}.ok{color:#3f6212}.muted{color:#6b756c;font-size:13px}
+.row{display:flex;gap:12px}.row>div{flex:1}
+pre{white-space:pre-wrap;font-family:inherit;background:#f4f7ef;padding:12px;border-radius:6px;margin:0}
+</style></head><body>
+<header><strong>Iron<span>Peak</span> Fitness</strong>
+<span>{% if user %}{{ user.name }} ({{ user.role }})<a href="/logout">Logout</a>{% endif %}</span></header>
+<main>{% block body %}{% endblock %}</main>
+</body></html>

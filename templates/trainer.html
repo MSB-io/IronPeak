@@ -1,0 +1,14 @@
+{% extends "base.html" %}{% block body %}
+<div class="card"><h2>Coach dashboard &ndash; {{ user.name }}</h2></div>
+<div class="card"><h3>Upcoming sessions</h3>
+<table><tr><th>Date</th><th>Time</th><th>Member</th></tr>
+{% for b in bookings %}<tr><td>{{ b.slot_date }}</td><td>{{ b.slot_time }}</td><td>{{ b.full_name }}</td></tr>
+{% else %}<tr><td colspan="3" class="muted">No sessions</td></tr>{% endfor %}</table></div>
+{% for m in members %}
+<div class="card"><h3>{{ m.full_name }} <span class="muted">&middot; {{ m.plan }} till {{ m.plan_expiry }} &middot; {{ m.phone }}</span></h3>
+<p><strong>Goals:</strong> {{ m.goals|safe }}</p>
+<p><strong>Health notes:</strong> {{ m.health_notes or '-' }}</p>
+<form method="post" action="/trainer/plan"><input type="hidden" name="member_id" value="{{ m.id }}">
+<label>Workout plan</label><textarea name="workout_plan" rows="3">{{ m.workout_plan or '' }}</textarea>
+<button>Save plan</button></form></div>
+{% else %}<div class="card muted">No members assigned to you yet.</div>{% endfor %}{% endblock %}

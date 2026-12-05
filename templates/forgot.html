@@ -1,0 +1,17 @@
+{% extends "base.html" %}{% block body %}
+<div class="card" style="max-width:400px;margin:40px auto">
+<h2>Reset password</h2>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+{% if not sent %}
+<form method="post" action="/forgot">
+<label>Username</label><input name="username" required>
+<button>Send OTP</button></form>
+{% else %}
+{% if phone_end %}<p class="ok">A 4-digit OTP has been sent by SMS to your mobile ending in {{ phone_end }}.</p>{% endif %}
+<form method="post" action="/reset">
+<input type="hidden" name="username" value="{{ username }}">
+<label>OTP</label><input name="otp" required>
+<label>New password</label><input name="new_password" type="password" required>
+<button>Change password</button></form>
+{% endif %}
+<p class="muted"><a href="/login">&larr; Back to sign in</a></p></div>{% endblock %}

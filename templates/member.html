@@ -1,0 +1,18 @@
+{% extends "base.html" %}{% block body %}
+<div class="card"><h2>Let's go, {{ me.full_name }}!</h2>
+<p>Plan: <strong>{{ me.plan }}</strong> &middot; valid till {{ me.plan_expiry }} &middot; Trainer: <strong>{{ me.trainer }}</strong></p></div>
+<div class="card"><h3>My workout plan</h3><pre>{{ me.workout_plan or 'Your trainer has not written a plan yet.' }}</pre></div>
+<div class="card"><h3>My goals and health notes</h3>
+<p class="muted">Your trainer reads this before every session.</p>
+<form method="post" action="/goals">
+<label>Fitness goals</label><textarea name="goals" rows="2">{{ me.goals or '' }}</textarea>
+<label>Injuries or health conditions</label><textarea name="health_notes" rows="2">{{ me.health_notes or '' }}</textarea>
+<button>Save</button></form></div>
+<div class="card"><h3>Personal training sessions</h3>
+<table><tr><th>Date</th><th>Time</th></tr>
+{% for b in bookings %}<tr><td>{{ b.slot_date }}</td><td>{{ b.slot_time }}</td></tr>
+{% else %}<tr><td colspan="2" class="muted">No sessions booked</td></tr>{% endfor %}</table>
+<form method="post" action="/book" style="margin-top:12px">
+<div class="row"><div><label>Date</label><input type="date" name="slot_date" value="{{ today }}"></div>
+<div><label>Time</label><select name="slot_time"><option>06:00</option><option>07:00</option><option>08:00</option><option>18:00</option><option>19:00</option><option>20:00</option></select></div></div>
+<button>Book session</button></form></div>{% endblock %}

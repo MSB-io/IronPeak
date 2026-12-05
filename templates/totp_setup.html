@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Set Up Two-Factor Authentication (TOTP)</h2>
+<p>Trainer and admin accounts must enrol an authenticator app (Google Authenticator, Authy, etc.).</p>
+{% if error %}<p style="color:red;">{{ error }}</p>{% endif %}
+<p><strong>Secret key:</strong> <code>{{ secret }}</code></p>
+<p><strong>Provisioning URI:</strong> <code>{{ uri }}</code></p>
+<form method="post">
+  <label>Enter 6-digit code from your authenticator app:</label><br>
+  <input type="text" name="code" required autocomplete="one-time-code" maxlength="6">
+  <button type="submit">Verify &amp; Enable</button>
+</form>
+{% endblock %}

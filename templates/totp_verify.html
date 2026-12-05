@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Two-Factor Authentication</h2>
+<p>Enter the 6-digit code from your authenticator app.</p>
+{% if error %}<p style="color:red;">{{ error }}</p>{% endif %}
+<form method="post">
+  <label>6-digit TOTP code:</label><br>
+  <input type="text" name="code" required autocomplete="one-time-code" maxlength="6">
+  <button type="submit">Verify</button>
+</form>
+{% endblock %}

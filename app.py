@@ -1,29 +1,41 @@
 """
-IronPeak Fitness - Member App (v1.0)
-------------------------------------
+IronPeak Fitness - Member App (v2.0 - Hardened)
+-----------------------------------------------
 TRAINING APPLICATION - ITM Secure Application Development course.
-This app is intentionally insecure. Run it only on your own machine
-(it listens on 127.0.0.1 only). Never deploy it on a server.
+Hardened for Assignment 2: parameterised queries, Werkzeug salted slow hashing,
+env secret key, cookie flags, session regeneration, role from DB, login
+throttling/lockout, password policy, secure reset, and TOTP for trainers/admins.
 
 Run:   python3 app.py      then open  http://127.0.0.1:5050
 """
-import hashlib
 import os
-import random
+import re
+import secrets
 import sqlite3
+import time
 from datetime import date
 
+import pyotp
 from flask import (Flask, g, jsonify, redirect, render_template, request,
                    session, url_for)
+from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "gym.db")
 
 app = Flask(__name__)
-app.secret_key = "ironpeak"
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
+)
 
-# SMS provider used to send password-reset OTPs
-SMS_API_KEY = "sms_live_IRONPEAK_55c9a1e7"
+MAX_LOGIN_ATTEMPTS = 5
+LOCKOUT_SECONDS = 300
+OTP_EXPIRY_SECONDS = 300
+MAX_OTP_ATTEMPTS = 5
+TOTP_ROLES = ("trainer", "admin")
 
 
 # ---------------------------------------------------------------- database
@@ -42,7 +54,25 @@ def close_db(_exc):
 
 
 def hash_password(password):
-    return hashlib.md5(password.encode()).hexdigest()
+    return generate_password_hash(password)
+
+
+def verify_password(stored_hash, password):
+    return check_password_hash(stored_hash, password)
+
+
+def validate_password(password):
+    if len(password) < 8:
+        return False, "Password must be at least 8 characters long"
+    if not re.search(r"[A-Z]", password):
+        return False, "Password must include at least one uppercase letter"
+    if not re.search(r"[a-z]", password):
+        return False, "Password must include at least one lowercase letter"
+    if not re.search(r"\d", password):
+        return False, "Password must include at least one digit"
+    if not re.search(r"[^A-Za-z0-9]", password):
+        return False, "Password must include at least one special character"
+    return True, None
 
 
 def init_db():
@@ -55,7 +85,7 @@ def init_db():
         username TEXT UNIQUE NOT NULL,
         password TEXT NOT NULL,
         full_name TEXT NOT NULL,
-        role TEXT NOT NULL,            -- member | trainer
+        role TEXT NOT NULL,            -- member | trainer | admin
         phone TEXT,
         plan TEXT,                     -- Monthly | Quarterly | Annual
         plan_expiry TEXT,
@@ -63,7 +93,13 @@ def init_db():
         goals TEXT,                    -- written by the member
         health_notes TEXT,             -- injuries / conditions the trainer must know
         workout_plan TEXT,             -- written by the trainer
-        reset_otp TEXT
+        reset_otp TEXT,
+        reset_otp_expires REAL,
+        reset_otp_attempts INTEGER DEFAULT 0,
+        failed_logins INTEGER DEFAULT 0,
+        locked_until REAL DEFAULT 0,
+        totp_secret TEXT,
+        totp_enabled INTEGER DEFAULT 0
     );
     CREATE TABLE bookings (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,9 +132,16 @@ def init_db():
 
 # ---------------------------------------------------------------- helpers
 def current_user():
-    if "user_id" not in session:
+    uid = session.get("user_id")
+    if not uid:
         return None
-    return {"id": session["user_id"], "name": session["name"], "role": session["role"]}
+    row = get_db().execute(
+        "SELECT id, full_name, role FROM users WHERE id = ?", (uid,)
+    ).fetchone()
+    if not row:
+        session.clear()
+        return None
+    return {"id": row["id"], "name": row["full_name"], "role": row["role"]}
 
 
 def login_required(role=None):
@@ -128,31 +171,98 @@ def index():
 def login():
     error = None
     if request.method == "POST":
-        username = request.form.get("username", "")
+        username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        query = ("SELECT * FROM users WHERE username = '" + username +
-                 "' AND password = '" + hash_password(password) + "'")
-        try:
-            user = get_db().execute(query).fetchone()
-        except Exception as e:
-            return render_template("error.html", msg="Database error: " + str(e) + " | Query: " + query), 500
-        if user:
+        db = get_db()
+        user = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        if user and user["locked_until"] and user["locked_until"] > time.time():
+            return render_template("login.html", error="Too many failed attempts. Try again later."), 429
+        if user and verify_password(user["password"], password):
+            db.execute("UPDATE users SET failed_logins = 0, locked_until = 0 WHERE id = ?", (user["id"],))
+            db.commit()
+            session.clear()
+            if user["role"] in TOTP_ROLES:
+                session["pending_totp_user_id"] = user["id"]
+                if user["totp_enabled"]:
+                    return redirect(url_for("totp_verify"))
+                return redirect(url_for("totp_setup"))
             session["user_id"] = user["id"]
-            session["name"] = user["full_name"]
-            session["role"] = user["role"]
             return redirect(url_for("index"))
+        if user:
+            attempts = (user["failed_logins"] or 0) + 1
+            locked_until = time.time() + LOCKOUT_SECONDS if attempts >= MAX_LOGIN_ATTEMPTS else 0
+            db.execute("UPDATE users SET failed_logins = ?, locked_until = ? WHERE id = ?",
+                       (attempts, locked_until, user["id"]))
+            db.commit()
         error = "Invalid username or password"
     return render_template("login.html", error=error)
+
+
+@app.route("/totp/setup", methods=["GET", "POST"])
+def totp_setup():
+    uid = session.get("pending_totp_user_id")
+    if not uid:
+        return redirect(url_for("login"))
+    db = get_db()
+    user = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    if not user or user["role"] not in TOTP_ROLES:
+        session.clear()
+        return redirect(url_for("login"))
+    secret = session.get("setup_totp_secret")
+    if not secret:
+        secret = pyotp.random_base32()
+        session["setup_totp_secret"] = secret
+    uri = pyotp.TOTP(secret).provisioning_uri(name=user["username"], issuer_name="IronPeak Fitness")
+    error = None
+    if request.method == "POST":
+        code = request.form.get("code", "").strip()
+        if pyotp.TOTP(secret).verify(code, valid_window=1):
+            db.execute("UPDATE users SET totp_secret = ?, totp_enabled = 1 WHERE id = ?", (secret, uid))
+            db.commit()
+            session.clear()
+            session["user_id"] = uid
+            return redirect(url_for("index"))
+        error = "Invalid authenticator code. Please try again."
+    return render_template("totp_setup.html", secret=secret, uri=uri, error=error)
+
+
+@app.route("/totp/verify", methods=["GET", "POST"])
+def totp_verify():
+    uid = session.get("pending_totp_user_id")
+    if not uid:
+        return redirect(url_for("login"))
+    db = get_db()
+    user = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    if not user or not user["totp_enabled"] or not user["totp_secret"]:
+        session.clear()
+        return redirect(url_for("login"))
+    error = None
+    if request.method == "POST":
+        attempts = session.get("totp_attempts", 0)
+        if attempts >= MAX_OTP_ATTEMPTS:
+            session.clear()
+            return render_template("error.html", msg="Too many invalid TOTP attempts. Please log in again."), 429
+        code = request.form.get("code", "").strip()
+        if pyotp.TOTP(user["totp_secret"]).verify(code, valid_window=1):
+            session.clear()
+            session["user_id"] = uid
+            return redirect(url_for("index"))
+        session["totp_attempts"] = attempts + 1
+        error = "Invalid authenticator code"
+    return render_template("totp_verify.html", error=error)
 
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
         f = request.form
+        ok, pw_err = validate_password(f.get("password", ""))
+        if not ok:
+            return render_template("register.html", error=pw_err)
         try:
             get_db().execute("INSERT INTO users (username,password,full_name,role,phone,plan,plan_expiry,trainer_id) "
                              "VALUES (?,?,?,?,?,?,?,?)",
-                             (f["username"], hash_password(f["password"]), f["full_name"], "member",
+                             (f["username"].strip(), hash_password(f["password"]), f["full_name"].strip(), "member",
                               f.get("phone"), "Monthly", "2026-12-31", 1))
             get_db().commit()
         except sqlite3.IntegrityError:
@@ -167,20 +277,23 @@ def logout():
     return redirect(url_for("login"))
 
 
-# ---------------------------------------------------------------- forgot password (OTP by SMS)
+# ---------------------------------------------------------------- forgot password (secure token + expiry + limit)
 @app.route("/forgot", methods=["GET", "POST"])
 def forgot():
     if request.method == "POST":
         db = get_db()
-        user = db.execute("SELECT * FROM users WHERE username=?", (request.form["username"],)).fetchone()
-        if not user:
-            return render_template("forgot.html", error="No such user", sent=False)
-        otp = str(random.randint(1000, 9999))
-        db.execute("UPDATE users SET reset_otp=? WHERE id=?", (otp, user["id"]))
-        db.commit()
-        print("[SMS to %s] Your IronPeak password reset OTP is %s" % (user["phone"], otp))
-        return render_template("forgot.html", error=None, sent=True, username=user["username"],
-                               phone_end=(user["phone"] or "")[-2:])
+        username = request.form.get("username", "").strip()
+        user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        if user:
+            token = secrets.token_urlsafe(12)
+            expires = time.time() + OTP_EXPIRY_SECONDS
+            db.execute(
+                "UPDATE users SET reset_otp=?, reset_otp_expires=?, reset_otp_attempts=0 WHERE id=?",
+                (token, expires, user["id"]),
+            )
+            db.commit()
+            print("[RESET TOKEN for %s] %s (expires in 5 min)" % (user["username"], token))
+        return render_template("forgot.html", error=None, sent=True, username=username, phone_end="**")
     return render_template("forgot.html", error=None, sent=False)
 
 
@@ -188,11 +301,28 @@ def forgot():
 def reset():
     f = request.form
     db = get_db()
-    user = db.execute("SELECT * FROM users WHERE username=?", (f["username"],)).fetchone()
-    if not user or not user["reset_otp"] or f["otp"] != user["reset_otp"]:
-        return render_template("forgot.html", error="Wrong OTP, please try again", sent=True,
-                               username=f["username"], phone_end="")
-    db.execute("UPDATE users SET password=? WHERE id=?", (hash_password(f["new_password"]), user["id"]))
+    username = f.get("username", "").strip()
+    user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    if not user or not user["reset_otp"] or not user["reset_otp_expires"]:
+        return render_template("forgot.html", error="Invalid or expired reset code", sent=True,
+                               username=username, phone_end="**")
+    if time.time() > user["reset_otp_expires"]:
+        return render_template("forgot.html", error="Reset code expired. Request a new one.", sent=False)
+    attempts = user["reset_otp_attempts"] or 0
+    if attempts >= MAX_OTP_ATTEMPTS:
+        return render_template("forgot.html", error="Too many failed attempts. Request a new code.", sent=False)
+    if not secrets.compare_digest(f.get("otp", "").strip(), user["reset_otp"]):
+        db.execute("UPDATE users SET reset_otp_attempts=? WHERE id=?", (attempts + 1, user["id"]))
+        db.commit()
+        return render_template("forgot.html", error="Invalid reset code", sent=True,
+                               username=username, phone_end="**")
+    ok, pw_err = validate_password(f.get("new_password", ""))
+    if not ok:
+        return render_template("forgot.html", error=pw_err, sent=True, username=username, phone_end="**")
+    db.execute(
+        "UPDATE users SET password=?, reset_otp=NULL, reset_otp_expires=NULL, reset_otp_attempts=0 WHERE id=?",
+        (hash_password(f["new_password"]), user["id"]),
+    )
     db.commit()
     return render_template("error.html", msg="Password changed. You can now log in."), 200
 
@@ -244,7 +374,8 @@ def trainer_home():
 @login_required("trainer")
 def save_plan():
     db = get_db()
-    db.execute("UPDATE users SET workout_plan=? WHERE id=?", (request.form["workout_plan"], request.form["member_id"]))
+    db.execute("UPDATE users SET workout_plan=? WHERE id=? AND trainer_id=?",
+               (request.form["workout_plan"], request.form["member_id"], session["user_id"]))
     db.commit()
     return redirect(url_for("trainer_home"))
 
@@ -253,25 +384,45 @@ def save_plan():
 @app.route("/api/v1/login", methods=["POST"])
 def api_login():
     data = request.get_json(silent=True) or {}
-    user = get_db().execute("SELECT * FROM users WHERE username=? AND password=?",
-                            (data.get("username", ""), hash_password(data.get("password", "")))).fetchone()
-    if not user:
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+    db = get_db()
+    user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    if user and user["locked_until"] and user["locked_until"] > time.time():
+        return jsonify({"ok": False, "error": "account temporarily locked"}), 429
+    if not user or not verify_password(user["password"], password):
+        if user:
+            attempts = (user["failed_logins"] or 0) + 1
+            locked_until = time.time() + LOCKOUT_SECONDS if attempts >= MAX_LOGIN_ATTEMPTS else 0
+            db.execute("UPDATE users SET failed_logins=?, locked_until=? WHERE id=?",
+                       (attempts, locked_until, user["id"]))
+            db.commit()
         return jsonify({"ok": False, "error": "invalid credentials"}), 401
+    db.execute("UPDATE users SET failed_logins=0, locked_until=0 WHERE id=?", (user["id"],))
+    db.commit()
+    session.clear()
     session["user_id"] = user["id"]
-    session["name"] = user["full_name"]
-    session["role"] = user["role"]
     return jsonify({"ok": True, "user_id": user["id"], "role": user["role"]})
 
 
 @app.route("/api/v1/members/<int:member_id>")
 @login_required()
 def api_member(member_id):
-    m = get_db().execute("SELECT * FROM users WHERE id=?", (member_id,)).fetchone()
+    user = current_user()
+    m = get_db().execute(
+        "SELECT id, username, full_name, role, phone, plan, plan_expiry, trainer_id, goals, health_notes, workout_plan "
+        "FROM users WHERE id=?",
+        (member_id,),
+    ).fetchone()
     if not m:
         return jsonify({"error": "not found"}), 404
+    if user["role"] == "member" and user["id"] != m["id"]:
+        return jsonify({"error": "forbidden"}), 403
+    if user["role"] == "trainer" and m["trainer_id"] != user["id"]:
+        return jsonify({"error": "forbidden"}), 403
     return jsonify(dict(m))
 
 
 if __name__ == "__main__":
     init_db()
-    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5050")), debug=True)
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5050")), debug=False)

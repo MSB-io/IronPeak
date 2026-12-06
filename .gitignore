@@ -2,3 +2,5 @@ venv/
 __pycache__/
 gym.db
 *.pyc
+.DS_Store
+Day2_Assignment_Briefs.pptx.pdf
